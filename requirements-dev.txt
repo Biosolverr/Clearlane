@@ -1,0 +1,8 @@
+# Versions the suite was developed and run against.
+pytest==9.2.0
+genlayer-test==0.30.0
+genlayer-py==0.19.1
+# AST lint + SDK validation for GenVM v0.4 contracts (the final 0.11.0 cannot load the v0.4 SDK):
+genvm-linter==0.11.1rc2
+# Optional: the local simulator used for the gltest integration suite
+# genlayer-test[sim]==0.30.0
