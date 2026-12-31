@@ -1,3 +1,4 @@
+[TESTING.md](https://github.com/user-attachments/files/37052647/TESTING.md)
 # Testing
 
 | Layer | Command | Needs | Status of the author's runs |
@@ -6,7 +7,7 @@
 | Generated docs up to date | `make docs-check` | - | passed |
 | Direct suite | `make test` | GitHub access on first run (SDK, ~300 MB) | passed |
 | gltest integration | `make test-integration` | a running Studio/localnet | passed on the local simulator `glsim` with workarounds; **not run on a real Studio** |
-| Mutation check | `make mutation` | ~10 min | all mutants caught (3 first slipped through, tests were strengthened) |
+| Mutation check | `make mutation` | ~10 min | see `TEST_EVIDENCE.md` |
 | Manual runbook | `docs/MANUAL_RUNBOOK.md` | Studio v0.123 + 5 funded accounts | run by hand on Studio, see `TEST_EVIDENCE.md` |
 
 ## Direct suite (`tests/direct`)
@@ -48,7 +49,17 @@ gltest tests/integration -v -s
   `CLEARLANE_MEASURE=20` (`test_consensus_rate.py`: share of judgment transactions rejected by real validators).
 
 ## Mutation check
-`scripts/mutation_check.py` breaks the contract in 27 deliberate ways (off-by-one windows, forgotten
+`scripts/mutation_check.py` breaks the contract in 35 deliberate ways (off-by-one windows, forgotten
 accounting, open authorisation, wrong payee, stale caches, missing normalisation, ...) and requires the
 direct suite to fail for each. Three mutants initially survived because the policy-snapshot tests covered only
 some fields; the tests were strengthened until all were caught.
+
+## Running the integration suite on the hosted Studio (what was learned)
+* The hosted Studio allows **500 requests per hour**; the whole suite needs about 3000. The harness throttles to
+  450/h (`CLEARLANE_RPC_PER_HOUR`, `0` disables it) and waits out rate-limit errors, but a full run would take
+  hours. Use a local Studio or the simulator for the whole suite and run single tests on the hosted one.
+* Never run several `gltest` windows in parallel against the hosted Studio: they share the limit.
+* Use `--default-wait-interval 8000` to poll less often. `CLEARLANE_WAIT_FINALIZED=1` waits for finalization on every
+  transaction; LLM-judging calls already wait for it by default (`CLEARLANE_FINALIZE_LLM=0` turns that off).
+* Two LLM transactions in a row ended Undetermined (`committee_unavailable`) on the hosted Studio before the harness
+  waited for finalization; whether the wait fixes it is unconfirmed (`TEST_EVIDENCE.md`, section 3).
