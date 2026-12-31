@@ -23,6 +23,15 @@
 #  * Accounting: committed[invoice] = live matched payments + the part the creditor has actually consumed
 #    (settled amount, or the creditor share of a DEADLOCK split). Only refunded value is released.
 #  * Amounts are native-token base units (no currency label: nothing here converts value).
+#
+# Principles, in priority order (details and where each is enforced: docs/DESIGN_PRINCIPLES.md):
+#   1. Funds only ever go to the payer or to the beneficiary the payer designated.
+#   2. LIVENESS beats every guarantee: no path may lock money for good. Anything that "protects" a party
+#      (the creditor's freeze of a refund, the admin's intake pause) is a bounded DELAY, never a lock.
+#   3. Outcomes are deterministic: the result may not depend on who calls or on the order of two exits.
+#      (After `dispute_deadline` only `force_deadlock` exists; before it only `decide`.)
+#   4. Doubt resolves to the strictest state, with a time-based way out.
+#   5. The admin is trusted INSIDE hard bounds (policy corridor, watchlist, intake pause) and can never move funds.
 import json
 import datetime as _dt
 
@@ -46,7 +55,7 @@ DEFAULT_POLICY = {
     'dispute_deadline': 7 * 24 * 3600,  # no verdict by then -> anyone may force the DEADLOCK exit
     'min_deposit': 10,                 # dispute deposit floor
     'deposit_bps': 500,                # dispute deposit = max(min_deposit, 5% of the payment), exact
-    'deadlock_payer_bps': 5000,        # DEADLOCK split: payer share of the payment (10000 = full refund)
+    'deadlock_payer_bps': 5000,        # DEADLOCK split: payer share of the payment (corridor 2500..7500)
 }
 POLICY_BOUNDS = {
     'judge_timeout': (60, 7 * 24 * 3600),
@@ -55,9 +64,10 @@ POLICY_BOUNDS = {
     'dispute_deadline': (120, 90 * 24 * 3600),
     'min_deposit': (1, 10**30),
     'deposit_bps': (100, 5000),
-    'deadlock_payer_bps': (0, 10000),
+    'deadlock_payer_bps': (2500, 7500),   # corridor: 0 or 10000 would break the fail-safe asymmetry or the deposit's meaning
 }
 MAX_ROUNDS = 3                     # undecidable arbitration rounds before the DEADLOCK exit
+MAX_PAUSE = 7 * 24 * 3600          # longest intake pause the admin can set (a pause is a delay, never a lock)
 MAX_MATCH_ATTEMPTS = 3             # match attempts per payment (retries only by a party)
 EVIDENCE_LIMIT = 3                 # entries per side
 TEXT_MAX = 500
@@ -199,6 +209,7 @@ class ClearLane(gl.contract.Contract):
     deposits_total: u256
     policy: str
     policy_version: u64
+    paused_until: u64                  # intake pause (new escrow only); 0 = not paused
     admin: Address
     pending_admin: str
 
@@ -212,6 +223,7 @@ class ClearLane(gl.contract.Contract):
         self.deposits_total = u256(0)
         self.policy = json.dumps(DEFAULT_POLICY)
         self.policy_version = u64(1)
+        self.paused_until = u64(0)
 
     # ================================================================== admin & policy
     def _only_admin(self) -> None:
@@ -243,6 +255,20 @@ class ClearLane(gl.contract.Contract):
         _check_policy(pol)
         self.policy = json.dumps(pol)
         self.policy_version = u64(int(self.policy_version) + 1)
+
+    @gl.public.write
+    def set_intake_pause(self, until: int) -> None:
+        """Admin circuit breaker for NEW escrow only: `register_payment` is refused until `until`.
+        It never touches existing payments: refunds, settlement, disputes, arbitration and the deadlock exit
+        all keep working, so a pause delays new business and cannot lock money. `until` is a unix time at most
+        MAX_PAUSE from now; 0 lifts the pause."""
+        self._only_admin()
+        if until == 0:
+            self.paused_until = u64(0)
+            return
+        now = _now()
+        _req(now < until <= now + MAX_PAUSE, 'pause must end within 7 days from now')
+        self.paused_until = u64(int(until))
 
     # ================================================================== identity
     @gl.public.write
@@ -354,6 +380,7 @@ class ClearLane(gl.contract.Contract):
     @gl.public.write.payable
     def register_payment(self, beneficiary: str, remittance: str) -> str:
         """The payer designates WHO gets paid; the matcher only picks which of that beneficiary's invoices."""
+        _req(_now() >= int(self.paused_until), 'intake paused')
         amt = int(gl.message.value)
         payer = str(gl.message.sender_address)
         ben = _akey(beneficiary)
@@ -369,7 +396,7 @@ class ClearLane(gl.contract.Contract):
             'payer': payer, 'beneficiary': ben, 'amount': amt, 'remittance': remittance,
             'received_at': now, 'updated_at': now, 'state': RECEIVED,
             'invoice_id': '', 'consumed': 0, 'match_attempts': 0,
-            'held_from': -1, 'held_ver': 0, 'hold_reason': '',
+            'held_from': -1, 'held_ver': 0, 'held_at': 0, 'hold_reason': '',
             'cleared_at': 0, 'disputed_at': 0,
             'policy': json.loads(self.policy), 'policy_version': int(self.policy_version),
             'log': [[RECEIVED, now, '']],
@@ -396,6 +423,7 @@ class ClearLane(gl.contract.Contract):
     def _hold(self, p: dict, reason: str) -> None:
         p['held_from'] = p['state']                            # RECEIVED (payer) or MATCHED (beneficiary)
         p['held_ver'] = int(self.wl_version)
+        p['held_at'] = _now()                                  # refund delay counts from the FIRST hold
         p['hold_reason'] = reason[:64]
         self._to(p, HELD, reason)
 
@@ -485,14 +513,21 @@ class ClearLane(gl.contract.Contract):
     # ---------------------------------------------------------------- refund
     @gl.public.write
     def claim_refund(self, pid: str) -> None:
-        """CLEARED payments are NOT refundable (the creditor's guarantee starts at CLEARED); the payer's
-        remedy there is the dispute. Before CLEARED the creditor can freeze the refund right at any time by
-        calling screen_beneficiary (permissionless)."""
+        """Refund rules (liveness first: every branch ends in a refund within `judge_timeout`, except CLEARED
+        which has the dispute):
+          * UNMATCHED, or HELD because the PAYER was flagged: at once (nothing can progress, fail-safe);
+          * HELD because the BENEFICIARY was flagged/unclear: after `judge_timeout` from the hold. That is a
+            DELAY, not a lock: it gives the admin time to fix a wrong watchlist entry and anyone to `rescreen`;
+          * RECEIVED / SCREENED / MATCHED (judges silent): after `judge_timeout` from the last transition;
+          * CLEARED: never (the payer's remedy is the dispute). The creditor's guarantee starts there, and before
+            it the creditor can only delay a refund by getting the payment CLEARED, not block it for good."""
         p = self._p(pid)
         _req(str(gl.message.sender_address) == p['payer'], 'only payer')
         st = p['state']
-        if st in (HELD, UNMATCHED):                           # nothing can progress: refund at once
-            pass
+        if st == UNMATCHED or (st == HELD and p['held_from'] == RECEIVED):
+            pass                                              # refund at once
+        elif st == HELD:                                      # beneficiary hold: bounded delay from the first hold
+            _req(_now() >= p['held_at'] + p['policy']['judge_timeout'], 'beneficiary hold: refund after judge timeout')
         elif st in (RECEIVED, SCREENED, MATCHED):             # judges silent for too long
             _req(_now() >= p['updated_at'] + p['policy']['judge_timeout'], 'judge timeout not reached')
         else:
@@ -552,6 +587,8 @@ class ClearLane(gl.contract.Contract):
         # permissionless: the verdict is consensus + deterministic limits, not the caller
         p = self._p(pid)
         _req(p['state'] == DISPUTED, 'dispute is closed')
+        _req(_now() < p['disputed_at'] + p['policy']['dispute_deadline'],
+             'dispute deadline passed: use force_deadlock')       # one exit at a time: no order-dependent outcome
         d = json.loads(self.disputes[pid])
         both_heard = len(d['ev_payer']) > 0 and len(d['ev_cred']) > 0
         _req(both_heard or _now() >= d['opened_at'] + p['policy']['response_window'],
@@ -571,7 +608,9 @@ class ClearLane(gl.contract.Contract):
 
     @gl.public.write
     def force_deadlock(self, pid: str) -> None:
-        """Consensus never completed (an undetermined tx leaves no trace): time-based last resort."""
+        """The only exit once `dispute_deadline` has passed (`decide` stops working at the same second, so the
+        outcome never depends on which of the two is called first). Also the way out when consensus never
+        completed: an undetermined transaction leaves no trace."""
         p = self._p(pid)
         _req(p['state'] == DISPUTED, 'bad state')
         _req(_now() >= p['disputed_at'] + p['policy']['dispute_deadline'], 'dispute deadline not reached')
@@ -637,6 +676,10 @@ class ClearLane(gl.contract.Contract):
     def policy_info(self) -> str:
         return json.dumps({'version': int(self.policy_version), 'policy': json.loads(self.policy),
                            'bounds': POLICY_BOUNDS})
+
+    @gl.public.view
+    def intake_paused_until(self) -> int:
+        return int(self.paused_until)
 
     @gl.public.view
     def required_deposit(self, pid: str) -> int:
