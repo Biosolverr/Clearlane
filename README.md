@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/35970473/README.md)
 # ClearLane
 
 A payment settlement pipeline written as **one GenLayer Intelligent Contract** (GenVM v0.4, Studio v0.123).
@@ -15,7 +14,8 @@ it proposes one token from a fixed whitelist, validators re-check it, and determ
   validator output) can route them elsewhere. Asserted by tests and by a fuzz invariant.
 * Money and accounting change in the same transaction as the verdict that triggers them (single contract).
 * Every stall has a deterministic exit: refund after a timeout, a forced deadlock exit, bounded retries.
-* Policy (windows, deposit, deadlock split) is versioned, bounded, and snapshotted into every payment.
+* Policy (windows, deposit, deadlock split inside a 25%-75% corridor) is versioned, bounded, and snapshotted into every payment.
+* A refund is never locked for good: protections for one party are bounded delays (the beneficiary-hold refund waits at most `judge_timeout`; the admin's intake pause only stops new escrow and lasts at most 7 days per call).
 
 ## What it does not do
 No KYC (a new address starts clean), no protection against a persuasive evidence text steering an LLM verdict
@@ -29,7 +29,8 @@ register_identity -> create_invoice -> register_payment (escrow)
  -> screen_originator -> match -> screen_beneficiary -> [challenge window] -> settle
         \-> HELD -> rescreen / claim_refund            \-> open_dispute -> submit_evidence -> decide
 ```
-State machine, roles, money flows and invariants: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+State machine, roles, money flows and invariants: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); the priority order of the
+design rules (liveness beats every guarantee): [`docs/DESIGN_PRINCIPLES.md`](docs/DESIGN_PRINCIPLES.md).
 Every method with its reverts: [`docs/API.md`](docs/API.md) (generated from the code).
 
 ## Quick start
@@ -43,21 +44,23 @@ check: [`docs/TESTING.md`](docs/TESTING.md). Deploying to Studio (file header, f
 [`docs/MANUAL_RUNBOOK.md`](docs/MANUAL_RUNBOOK.md).
 
 ## What is and is not proven
-Short version; the evidence table is in [`docs/TEST_EVIDENCE.md`](docs/TEST_EVIDENCE.md).
+Short version; the evidence table, with the exact versions, is in [`docs/TEST_EVIDENCE.md`](docs/TEST_EVIDENCE.md).
+**Two contract versions exist**: the manual Studio evidence belongs to the *previous* one; the *current* one (this
+repository) has automated evidence only and still has to be deployed and hand-tested.
 
 | | Result |
 |---|---|
-| Lint + SDK validation (`genvm-lint`) | passed (30 methods) |
-| Direct suite incl. 100 fuzz walks | 276 tests passed |
-| Mutation check | 27 deliberate bugs, all caught (3 initially slipped through; the tests were strengthened) |
-| gltest integration | 41 passed on the local simulator `glsim` with sandbox workarounds; **never run on a real Studio** |
-| Manual run of the scenarios on Studio v0.123.x | done by hand: settlement, timeout refunds, disputes decided both ways, sanctions hold, match retries, invoice overflow, deadlock by time, rescreen, policy and admin rotation (see the evidence table) |
+| Lint + SDK validation (`genvm-lint`), current | passed (32 methods) |
+| Direct suite incl. 100 fuzz walks, current | 317 tests passed |
+| Mutation check, current | 35 deliberate bugs, **all 35 caught** on this version (run in three slices; one mutant, a live policy used for the deadline inside `decide`, first slipped through, which exposed a missing test that was then added) |
+| gltest integration on the local simulator, current | 55 passed, with sandbox workarounds that are not in the repo |
+| gltest integration on the hosted Studio | **partial**: mocks and the virtual clock work and simple tests pass; every test that calls `match` right after a screening ended `Undetermined` (`committee_unavailable`), cause unconfirmed; the full suite exceeds the hosted request limit |
+| Manual run of all scenarios on Studio v0.123.x | done for the **previous** version (settlement, refunds, disputes decided both ways, sanctions hold, match retries, overflow, deadlock, rescreen, policy and admin rotation); **not repeated for the current version** |
 | CI workflow (`.github/workflows/ci.yml`) | written, **never run** |
 
-**Not proven:** the live rate at which real validators reject a judgment (strict token equality is the safe choice
-but can leave a judgment without effect, and calls are retryable), balance reconciliation of payouts, the failure
-case of a payout transfer, fee budgets beyond what Studio estimated, whether Studio matches mock keys by
-substring (the gltest suite assumes it), and anything against a malicious validator majority. No audit.
+**Not proven:** the live rate at which real validators reject a judgment, balance reconciliation of payouts, the
+failure case of a payout transfer, fee budgets beyond what Studio estimated, and anything against a malicious
+validator majority. No audit.
 
 ## Things worth knowing before you run it
 * **Units.** Contract amounts are wei. In the Studio UI the payable *Value* field took whole GEN while numeric
@@ -84,3 +87,4 @@ SECURITY.md  CONTRIBUTING.md  CHANGELOG.md  LICENSE (MIT)  Makefile  requirement
 ## License
 MIT, see [`LICENSE`](LICENSE). The copyright holder line says "ClearLane contributors": change it to the real
 owner before publishing.
+[README.md](https://github.com/user-attachments/files/37052559/README.md)
