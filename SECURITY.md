@@ -1,4 +1,3 @@
-[SECURITY.md](https://github.com/user-attachments/files/35973273/SECURITY.md)
 # Security policy
 
 **Status: prototype, not audited.** ClearLane is a hackathon-grade reference implementation. Do not put real
@@ -26,3 +25,4 @@ contract enforces, and the other items under "Residual risks" in `docs/THREAT_MO
 ## Supported versions
 Only the latest commit. A deployed contract is immutable: a fix means a new deployment, and results from an
 earlier deployment are not evidence for the new one (`CONTRIBUTING.md`).
+[SECURITY.md](https://github.com/user-attachments/files/37052671/SECURITY.md)
